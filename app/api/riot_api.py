@@ -227,6 +227,10 @@ def mint_access_token(sso_cookies):
     """Mint a fresh RSO access token from stored SSO cookies (needs `ssid`).
 
     Returns the access token, or None if the session has expired (re-login needed).
+
+    Riot rotates the SSO cookies (notably `ssid`) on reauth. The new values are
+    written back into `sso_cookies` in place, so the caller must save the
+    account afterwards; reusing the original cookie lets the session die.
     """
     if not sso_cookies or not sso_cookies.get("ssid"):
         return None
@@ -244,7 +248,15 @@ def mint_access_token(sso_cookies):
     resp.raise_for_status()
     data = resp.json()
     if data.get("type") != "response":
+        # Session rejected: the cookies Riot sends now are a signed-out set, so
+        # keep the stored ones untouched.
         return None
+    rotated = [c.name for c in resp.cookies if c.name in SSO_COOKIE_NAMES and c.value]
+    for cookie in resp.cookies:
+        if cookie.name in SSO_COOKIE_NAMES and cookie.value:
+            sso_cookies[cookie.name] = cookie.value
+    if rotated:
+        log.debug("mint_access_token: Riot rotated SSO cookies %s", rotated)
     uri = (((data.get("response") or {}).get("parameters") or {}).get("uri")) or ""
     match = re.search(r"access_token=([^&]+)", uri)
     return match.group(1) if match else None

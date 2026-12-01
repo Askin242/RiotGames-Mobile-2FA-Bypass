@@ -14,10 +14,18 @@ Two problems, both patched here because 0.4.5 is the latest release:
    since it dies before acking, the same message replays on every connect. We
    wrap `_handle_data_message` so a bad message is logged and skipped; the
    caller then acks it (so it stops replaying) and the listener keeps running.
+
+3. `_handle_data_message` takes the `crypto-key` and `encryption` headers and
+   blindly slices off `dh=` / `salt=`. Web Push headers may carry more than one
+   parameter (`dh=...;p256ecdsa=...`, comma-separated lists, any order), and
+   the extra text then lands in the base64 decode, giving a key of the wrong
+   length and "Invalid EC key" on every real login push (issue #14). We
+   normalise both headers to just their `dh` / `salt` value before the slice.
 """
 
 import base64
 import logging
+import re
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +35,36 @@ _applied = False
 def _b64pad(value):
     """Add the base64url padding the library omits."""
     return value + "=" * (-len(value) % 4)
+
+
+_HEADER_PARAM = {"crypto-key": "dh", "encryption": "salt"}
+
+
+def _header_param(header, name):
+    """Return parameter `name` from a Web Push header such as `crypto-key`.
+
+    Handles `;` and `,` separators, any parameter order, spaces and quotes.
+    Returns None when the parameter is absent.
+    """
+    for part in re.split(r"[;,]", header or ""):
+        key, sep, value = part.strip().partition("=")
+        if sep and key.strip().lower() == name:
+            return value.strip().strip('"')
+    return None
+
+
+def _normalise_header(key, value):
+    """Rewrite a crypto-key / encryption header to `dh=<v>` / `salt=<v>` only.
+
+    The library then strips the fixed prefix and gets exactly the value.
+    """
+    param = _HEADER_PARAM.get(key)
+    if param is None or not isinstance(value, str):
+        return value
+    found = _header_param(value, param)
+    if found is None:
+        return value
+    return f"{param}={found}"
 
 
 def apply():
@@ -54,16 +92,50 @@ def apply():
             _b64pad(credentials["keys"]["secret"]).encode("ascii")
         )
         privkey = load_der_private_key(der_data, password=None, backend=default_backend())
-        return http_decrypt(
-            raw_data,
-            salt=salt,
-            private_key=privkey,
-            dh=crypto_key,
-            version="aesgcm",
-            auth_secret=secret,
-        )
+        try:
+            return http_decrypt(
+                raw_data,
+                salt=salt,
+                private_key=privkey,
+                dh=crypto_key,
+                version="aesgcm",
+                auth_secret=secret,
+            )
+        except Exception:
+            # Lengths only, never the values: a valid push has a 65-byte key
+            # starting with 0x04 and a 16-byte salt.
+            log.warning(
+                "fcm_patch: decrypt failed (crypto-key %d bytes, first byte %s; "
+                "salt %d bytes; payload %d bytes)",
+                len(crypto_key),
+                f"0x{crypto_key[0]:02x}" if crypto_key else "-",
+                len(salt),
+                len(raw_data or b""),
+            )
+            raise
 
     _fpc.FcmPushClient._decrypt_raw_data = _decrypt_raw_data
+
+    # Normalise multi-parameter crypto-key / encryption headers before the
+    # library slices off its fixed `dh=` / `salt=` prefix.
+    _orig_app_data = _fpc.FcmPushClient._app_data_by_key
+    if not getattr(_orig_app_data, "_riot2fa_wrapped", False):
+
+        def _app_data_by_key(self, p, key, do_not_raise=False):
+            value = _orig_app_data(self, p, key, do_not_raise)
+            if key in _HEADER_PARAM:
+                normalised = _normalise_header(key, value)
+                if normalised != value:
+                    log.debug(
+                        "fcm_patch: %s header had extra parameters %s",
+                        key,
+                        [x.strip().partition("=")[0] for x in re.split(r"[;,]", value)],
+                    )
+                return normalised
+            return value
+
+        _app_data_by_key._riot2fa_wrapped = True
+        _fpc.FcmPushClient._app_data_by_key = _app_data_by_key
 
     # Make data-message handling resilient: one bad push must not kill the
     # listener. Returning normally lets the caller ack the message so it stops
@@ -88,4 +160,4 @@ def apply():
         _fpc.FcmPushClient._handle_data_message = _safe_handle_data_message
 
     _applied = True
-    log.debug("fcm_patch: applied padding-safe decrypt + resilient message handling")
+    log.debug("fcm_patch: applied padding-safe decrypt, header normalisation, resilient handling")

@@ -19,6 +19,28 @@ import shutil
 
 from app.api import SSO_COOKIE_NAMES
 
+# Riot's login page leaves "Stay signed in" (#rememberme) unticked. A login
+# without it gets a session-scoped `ssid` that Riot never extends, so the saved
+# account dies within days however often we refresh it ("CloudSession expired"
+# on QR sign-in). Tick the box with a real click so React's state (and the
+# login request, and the social sign-in redirects) carry remember=true. Only
+# the checkbox is touched: no fetch/XHR patching that hCaptcha could notice.
+_REMEMBER_JS = r"""
+(() => {
+  if (window.top !== window || window.__rso_remember) return;
+  window.__rso_remember = true;
+  let tries = 0;
+  const timer = setInterval(() => {
+    if (tries >= 40) return clearInterval(timer);
+    const el = document.getElementById('rememberme');
+    if (!el || el.checked) return;
+    if (el.closest('[data-testid="mfa-rememberme-checkbox"]')) return;
+    tries++;
+    el.click();
+  }, 500);
+})();
+"""
+
 
 def _use_bundled_chromium():
     """In the frozen build, point Patchright at the Chromium packed beside it."""
@@ -45,10 +67,24 @@ def _jar_for_host(cookies, host):
     return jar
 
 
+def _cookie_expiry(cookies, host, name):
+    """Unix expiry of cookie `name` for `host`; None for a session cookie.
+
+    A session-scoped `ssid` means "Stay signed in" did not take effect.
+    """
+    for c in cookies:
+        if c.get("name") == name and _domain_matches(c.get("domain", ""), host):
+            expires = c.get("expires")
+            if expires is not None and expires > 0:
+                return int(expires)
+            return None
+    return None
+
+
 def login(cancelled=lambda: False, timeout=600):
     """Open the stealth browser, let the user sign in, capture the session.
 
-    Returns {"cookies", "sso", "csrf"} once signed in, or None (browser closed /
+    Returns {"cookies", "sso", "sso_expires", "csrf"} once signed in, or None (browser closed /
     timed out). Blocks — run it off the GUI thread.
     """
     _use_bundled_chromium()
@@ -62,6 +98,10 @@ def login(cancelled=lambda: False, timeout=600):
                 headless=False,
                 no_viewport=True,
             )
+            try:
+                context.add_init_script(_REMEMBER_JS)
+            except Exception:
+                pass
             page = context.pages[0] if context.pages else context.new_page()
             try:
                 page.goto("https://account.riotgames.com/", wait_until="commit")
@@ -86,6 +126,7 @@ def login(cancelled=lambda: False, timeout=600):
                     return {
                         "cookies": acc,
                         "sso": sso,
+                        "sso_expires": _cookie_expiry(cookies, "auth.riotgames.com", "ssid"),
                         "csrf": acc.get("a12l-csrf-prod"),
                     }
             return None

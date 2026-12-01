@@ -515,6 +515,7 @@ class MainWindow(QMainWindow):
         access_token = None
         if sso.get("ssid"):
             account["sso"] = sso
+            account["sso_expires"] = data.get("sso_expires")
             try:
                 access_token = mint_access_token(sso)
             except Exception:
@@ -560,6 +561,18 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Success", f"2FA added for {result['name']}{result['push_note']}"
         )
+        account = result["account"]
+        if account.get("sso") and not account.get("sso_expires"):
+            # Session-scoped ssid: "Stay signed in" did not take, and Riot never
+            # extends such a session, so QR sign-in will stop working in days.
+            QMessageBox.warning(
+                self,
+                "Sign-in won't last",
+                f"{result['name']} was added, but Riot gave a short sign-in "
+                "(\"Stay signed in\" was off).\n\nCodes keep working, but QR "
+                "sign-in will stop in a few days. To fix it, remove the account "
+                "and add it again with \"Stay signed in\" ticked.",
+            )
 
     def _register_push(self, access_token, id_tok, puuid):
         """Register this account's FCM device so logins push here. Best-effort."""
