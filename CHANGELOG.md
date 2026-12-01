@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The section whose
 heading matches a release tag (e.g. `## v2.1.1`) is used as that release's notes,
 with GitHub's auto-generated commit list appended below it.
 
+## v2.1.7
+
+### Fixed
+- Login push prompts now appear: pushes whose encryption headers carry extra
+  parameters no longer fail with "Invalid EC key" (#14).
+- QR sign-in no longer stops with "CloudSession expired" after a few days. The
+  login now ticks Riot's "Stay signed in", and the refreshed sign-in Riot sends
+  back is saved. Accounts added before this version may need to be removed and
+  added again once.
+
+### Added
+- A warning after adding an account if Riot still gave a short sign-in.
+
 ## v2.1.6
 
 ### Fixed
